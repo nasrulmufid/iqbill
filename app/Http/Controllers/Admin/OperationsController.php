@@ -60,6 +60,9 @@ class OperationsController extends Controller
      */
     private function validatePackagePayload(Request $request, ?Package $ignore = null): array
     {
+        $burstEnabled = $request->boolean('burst_enabled');
+        $rateRule = ['regex:' . Package::RATE_TOKEN_REGEX];
+
         $rules = [
             'code' => ['required', 'string', 'max:30', $ignore ? Rule::unique('packages', 'code')->ignore($ignore->id) : 'unique:packages,code'],
             'name' => ['required', 'string', 'max:100'],
@@ -68,6 +71,16 @@ class OperationsController extends Controller
             'mikrotik_profile_name' => ['required', 'string', 'max:80'],
             'speed_download_mbps' => ['required', 'integer', 'min:1'],
             'speed_upload_mbps' => ['required', 'integer', 'min:1'],
+            'burst_enabled' => ['nullable', 'boolean'],
+            'burst_limit_download' => $burstEnabled ? array_merge(['required', 'string', 'max:20'], $rateRule) : ['nullable', 'string', 'max:20'],
+            'burst_limit_upload' => $burstEnabled ? array_merge(['required', 'string', 'max:20'], $rateRule) : ['nullable', 'string', 'max:20'],
+            'burst_threshold_download' => $burstEnabled ? array_merge(['required', 'string', 'max:20'], $rateRule) : ['nullable', 'string', 'max:20'],
+            'burst_threshold_upload' => $burstEnabled ? array_merge(['required', 'string', 'max:20'], $rateRule) : ['nullable', 'string', 'max:20'],
+            'burst_time_download' => $burstEnabled ? ['required', 'integer', 'min:1', 'max:3600'] : ['nullable', 'integer', 'min:1', 'max:3600'],
+            'burst_time_upload' => $burstEnabled ? ['required', 'integer', 'min:1', 'max:3600'] : ['nullable', 'integer', 'min:1', 'max:3600'],
+            'priority' => ['nullable', 'integer', 'min:1', 'max:8'],
+            'min_limit_download' => $burstEnabled ? array_merge(['nullable', 'required_with:min_limit_upload', 'string', 'max:20'], $rateRule) : ['nullable', 'string', 'max:20'],
+            'min_limit_upload' => $burstEnabled ? array_merge(['nullable', 'required_with:min_limit_download', 'string', 'max:20'], $rateRule) : ['nullable', 'string', 'max:20'],
             'price' => ['required', 'numeric', 'min:0'],
             'tax_rate' => ['required', 'numeric', 'min:0', 'max:100'],
             'router_ids' => ['nullable', 'array'],
@@ -78,8 +91,70 @@ class OperationsController extends Controller
             $rules['is_active'] = ['nullable', 'boolean'];
         }
 
-        $data = $request->validate($rules);
+        $messages = [
+            'burst_limit_download.regex' => 'Burst Limit Download must use MikroTik rate format with unit K, M, or G (e.g. 11M or 11000K).',
+            'burst_limit_upload.regex' => 'Burst Limit Upload must use MikroTik rate format with unit K, M, or G (e.g. 11M or 11000K).',
+            'burst_threshold_download.regex' => 'Burst Threshold Download must use MikroTik rate format with unit K, M, or G (e.g. 5250K or 5M).',
+            'burst_threshold_upload.regex' => 'Burst Threshold Upload must use MikroTik rate format with unit K, M, or G (e.g. 5250K or 5M).',
+            'min_limit_download.regex' => 'Limit At Download must use MikroTik rate format with unit K, M, or G (e.g. 875K or 1M).',
+            'min_limit_upload.regex' => 'Limit At Upload must use MikroTik rate format with unit K, M, or G (e.g. 875K or 1M).',
+            'min_limit_download.required_with' => 'Both Limit At Download and Upload must be filled together.',
+            'min_limit_upload.required_with' => 'Both Limit At Download and Upload must be filled together.',
+        ];
+
+        $data = $request->validate($rules, $messages);
         $data['service_type'] = 'pppoe';
+        $data['burst_enabled'] = $burstEnabled;
+
+        if ($burstEnabled) {
+            $data['burst_limit_download'] = Package::normalizeRateToken($data['burst_limit_download']);
+            $data['burst_limit_upload'] = Package::normalizeRateToken($data['burst_limit_upload']);
+            $data['burst_threshold_download'] = Package::normalizeRateToken($data['burst_threshold_download']);
+            $data['burst_threshold_upload'] = Package::normalizeRateToken($data['burst_threshold_upload']);
+            $data['burst_time_download'] = (int) $data['burst_time_download'];
+            $data['burst_time_upload'] = (int) $data['burst_time_upload'];
+            $data['priority'] = isset($data['priority']) && $data['priority'] !== '' ? (int) $data['priority'] : 8;
+            $data['min_limit_download'] = Package::normalizeRateToken($data['min_limit_download'] ?? null);
+            $data['min_limit_upload'] = Package::normalizeRateToken($data['min_limit_upload'] ?? null);
+
+            $maxDlKbps = (int) $data['speed_download_mbps'] * 1_000;
+            $maxUlKbps = (int) $data['speed_upload_mbps'] * 1_000;
+            $errors = [];
+
+            if (Package::parseRateToKbps($data['burst_limit_download']) < $maxDlKbps) {
+                $errors['burst_limit_download'] = 'Burst Limit Download must be greater than or equal to Max Download speed.';
+            }
+            if (Package::parseRateToKbps($data['burst_limit_upload']) < $maxUlKbps) {
+                $errors['burst_limit_upload'] = 'Burst Limit Upload must be greater than or equal to Max Upload speed.';
+            }
+            if (Package::parseRateToKbps($data['burst_threshold_download']) > $maxDlKbps) {
+                $errors['burst_threshold_download'] = 'Burst Threshold Download must be less than or equal to Max Download speed.';
+            }
+            if (Package::parseRateToKbps($data['burst_threshold_upload']) > $maxUlKbps) {
+                $errors['burst_threshold_upload'] = 'Burst Threshold Upload must be less than or equal to Max Upload speed.';
+            }
+            if ($data['min_limit_download'] !== null && Package::parseRateToKbps($data['min_limit_download']) > $maxDlKbps) {
+                $errors['min_limit_download'] = 'Limit At Download must be less than or equal to Max Download speed.';
+            }
+            if ($data['min_limit_upload'] !== null && Package::parseRateToKbps($data['min_limit_upload']) > $maxUlKbps) {
+                $errors['min_limit_upload'] = 'Limit At Upload must be less than or equal to Max Upload speed.';
+            }
+
+            if ($errors !== []) {
+                throw \Illuminate\Validation\ValidationException::withMessages($errors);
+            }
+        } else {
+            $data['burst_limit_download'] = null;
+            $data['burst_limit_upload'] = null;
+            $data['burst_threshold_download'] = null;
+            $data['burst_threshold_upload'] = null;
+            $data['burst_time_download'] = null;
+            $data['burst_time_upload'] = null;
+            $data['priority'] = null;
+            $data['min_limit_download'] = null;
+            $data['min_limit_upload'] = null;
+        }
+
         $routerIds = array_values(array_unique(array_map('intval', $data['router_ids'] ?? [])));
         unset($data['router_ids']);
 
@@ -100,12 +175,15 @@ class OperationsController extends Controller
     {
         [$data, $routerIds] = $this->validatePackagePayload($request, $package);
 
-        $provisioningChanged = $package->mikrotik_profile_name !== $data['mikrotik_profile_name']
-            || (int) $package->speed_download_mbps !== (int) $data['speed_download_mbps']
-            || (int) $package->speed_upload_mbps !== (int) $data['speed_upload_mbps']
-            || $package->service_type !== $data['service_type'];
+        $previousProfile = $package->mikrotik_profile_name;
+        $previousServiceType = $package->service_type;
+        $previousRateLimit = $package->mikrotikRateLimit();
 
         $package->update($data + ['is_active' => $request->boolean('is_active')]);
+
+        $provisioningChanged = $previousProfile !== $package->mikrotik_profile_name
+            || $previousServiceType !== $package->service_type
+            || $previousRateLimit !== $package->mikrotikRateLimit();
 
         if ($request->boolean('sync_routers') || $request->has('router_ids')) {
             $package->routers()->sync($routerIds);

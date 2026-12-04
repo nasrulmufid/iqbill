@@ -462,13 +462,13 @@ class MikrotikProvisioningService
 
     /**
      * Ensure the package profile exists on MikroTik and its rate-limit matches the application Package record.
-     * RouterOS rate-limit format: rx/tx = upload/download (e.g. 10M/20M).
+     * RouterOS rate-limit format: rx/tx = upload/download (e.g. 10M/20M or 7M/7M 11M/11M 5250K/5250K 53/53 8 875K/875K).
      */
     private function ensureProfileSynced(RouterOsClientInterface $client, Package $package): string
     {
         $profilePath = '/ppp/profile';
         $profileName = $package->mikrotik_profile_name;
-        $rateLimit = "{$package->speed_upload_mbps}M/{$package->speed_download_mbps}M";
+        $rateLimit = $package->mikrotikRateLimit();
         $comment = "BILLING:{$package->code}";
 
         $existing = $client->print($profilePath, ['name' => $profileName]);
