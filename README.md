@@ -87,15 +87,22 @@ For Ubuntu, Debian, CentOS, RHEL, Rocky Linux, AlmaLinux, and Fedora servers, us
 - Provides a safe, step-by-step uninstaller with optional pre-wipe MySQL SQL backup, volume/image cleanup, and optional Docker Engine removal.
 
 ```bash
-# Interactive menu (Install / Uninstall / Status)
+# Interactive menu (Install / Uninstall / Status / List)
 sudo bash iqbill.sh
 
-# Direct CLI commands
+# Direct CLI commands (single instance)
 sudo bash iqbill.sh install
 sudo bash iqbill.sh status
 sudo bash iqbill.sh uninstall
+
+# Multi-instance deployment on 1 server (isolated ports, databases, cookies, Redis, GOWA)
+sudo bash iqbill.sh install --instance iqbill_cabang1 --dir /opt/iqbill-cabang1
+sudo bash iqbill.sh install --instance iqbill_cabang2 --dir /opt/iqbill-cabang2
+sudo bash iqbill.sh list
 sudo bash iqbill.sh --help
 ```
+
+> For complete multi-instance architecture, reverse proxy configs (Nginx/Caddy), MySQL RAM tuning, and operational checklists, see [`docs/MULTI-INSTANCE-DOCKER.md`](docs/MULTI-INSTANCE-DOCKER.md).
 
 ---
 

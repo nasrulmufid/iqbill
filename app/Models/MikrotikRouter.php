@@ -116,6 +116,11 @@ class MikrotikRouter extends Model
             return false;
         }
 
+        // Block single-label Docker multi-instance container names (e.g. iqbill-cabang2-gowa, tenant2_db)
+        if (! str_contains($lower, '.') && preg_match('/(?:^|[_-])(gowa|db|mysql|redis|app|web|queue|scheduler)$/', $lower) === 1) {
+            return false;
+        }
+
         if (filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false) {
             $long = ip2long($host);
             if ($long === false) {

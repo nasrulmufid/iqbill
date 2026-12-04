@@ -20,15 +20,20 @@ x-app-env: &app-env
   SESSION_DRIVER: ${SESSION_DRIVER:-redis}
   SESSION_LIFETIME: ${SESSION_LIFETIME:-120}
   SESSION_ENCRYPT: ${SESSION_ENCRYPT:-true}
+  SESSION_COOKIE: ${SESSION_COOKIE:-${COMPOSE_PROJECT_NAME:-iqbill}_session}
+  SESSION_DOMAIN: ${SESSION_DOMAIN:-}
   SESSION_SECURE_COOKIE: ${SESSION_SECURE_COOKIE:-true}
   SESSION_SAME_SITE: ${SESSION_SAME_SITE:-lax}
   QUEUE_CONNECTION: ${QUEUE_CONNECTION:-redis}
   CACHE_STORE: ${CACHE_STORE:-redis}
-  CACHE_PREFIX: ${CACHE_PREFIX:-iqbill_}
+  CACHE_PREFIX: ${CACHE_PREFIX:-${COMPOSE_PROJECT_NAME:-iqbill}_}
   REDIS_CLIENT: ${REDIS_CLIENT:-predis}
   REDIS_HOST: ${REDIS_HOST:-redis}
   REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env before starting Docker Compose}
   REDIS_PORT: ${REDIS_PORT:-6379}
+  REDIS_DB: ${REDIS_DB:-0}
+  REDIS_CACHE_DB: ${REDIS_CACHE_DB:-1}
+  REDIS_PREFIX: ${REDIS_PREFIX:-${COMPOSE_PROJECT_NAME:-iqbill}_database_}
   TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
   ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@iqbill.local}
   ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set ADMIN_PASSWORD (min 12 chars) in .env before starting Docker Compose}
@@ -42,19 +47,20 @@ x-app-env: &app-env
   GOWA_API_URL: ${GOWA_API_URL:-http://gowa:3000}
   GOWA_BASIC_AUTH_USER: ${GOWA_BASIC_AUTH_USER:-iqbill}
   GOWA_BASIC_AUTH_PASSWORD: ${GOWA_BASIC_AUTH_PASSWORD:?Set GOWA_BASIC_AUTH_PASSWORD in .env before starting Docker Compose}
-  GOWA_DEVICE_ID: ${GOWA_DEVICE_ID:-iqbill}
+  GOWA_DEVICE_ID: ${GOWA_DEVICE_ID:-${COMPOSE_PROJECT_NAME:-iqbill}}
   GOWA_AUTO_SYNC: ${GOWA_AUTO_SYNC:-true}
   GOWA_FORCE_SYNC: ${GOWA_FORCE_SYNC:-false}
 
 services:
   web:
+    image: ${WEB_IMAGE:-${COMPOSE_PROJECT_NAME:-iqbill}-web:latest}
     build:
       context: .
       target: web
-    container_name: iqbill_web
+    container_name: ${COMPOSE_PROJECT_NAME:-iqbill}_web
     restart: unless-stopped
     ports:
-      - "${APP_PORT:-8080}:80"
+      - "${APP_HOST_BIND:-0.0.0.0}:${APP_PORT:-8080}:80"
     volumes:
       - fpm_sock:/run/php-fpm
     depends_on:
@@ -70,10 +76,11 @@ services:
       - frontend_net
 
   app:
+    image: ${APP_IMAGE:-${COMPOSE_PROJECT_NAME:-iqbill}-app:latest}
     build:
       context: .
       target: app
-    container_name: iqbill_app
+    container_name: ${COMPOSE_PROJECT_NAME:-iqbill}_app
     restart: unless-stopped
     environment:
       <<: *app-env
@@ -100,10 +107,11 @@ services:
       - gowa_net
 
   queue:
+    image: ${APP_IMAGE:-${COMPOSE_PROJECT_NAME:-iqbill}-app:latest}
     build:
       context: .
       target: app
-    container_name: iqbill_queue
+    container_name: ${COMPOSE_PROJECT_NAME:-iqbill}_queue
     restart: unless-stopped
     stop_grace_period: 30s
     environment:
@@ -130,10 +138,11 @@ services:
       - gowa_net
 
   scheduler:
+    image: ${APP_IMAGE:-${COMPOSE_PROJECT_NAME:-iqbill}-app:latest}
     build:
       context: .
       target: app
-    container_name: iqbill_scheduler
+    container_name: ${COMPOSE_PROJECT_NAME:-iqbill}_scheduler
     restart: unless-stopped
     stop_grace_period: 30s
     environment:
@@ -160,11 +169,13 @@ services:
 
   db:
     image: mysql:8.0
-    container_name: iqbill_db
+    container_name: ${COMPOSE_PROJECT_NAME:-iqbill}_db
     restart: unless-stopped
     command:
       - --character-set-server=utf8mb4
       - --collation-server=utf8mb4_unicode_ci
+      - --innodb-buffer-pool-size=${MYSQL_INNODB_BUFFER_POOL_SIZE:-128M}
+      - --max-connections=${MYSQL_MAX_CONNECTIONS:-100}
     environment:
       MYSQL_DATABASE: ${DB_DATABASE:-iqbill}
       MYSQL_USER: ${DB_USERNAME:-iqbill}
@@ -184,7 +195,7 @@ services:
 
   redis:
     image: redis:7-alpine
-    container_name: iqbill_redis
+    container_name: ${COMPOSE_PROJECT_NAME:-iqbill}_redis
     restart: unless-stopped
     command:
       - /bin/sh
@@ -206,7 +217,7 @@ services:
   gowa:
     # Pin to an explicit release tag (or immutable @sha256 digest via GOWA_IMAGE)
     image: ${GOWA_IMAGE:-aldinokemal2104/go-whatsapp-web-multidevice:latest}
-    container_name: iqbill_gowa
+    container_name: ${COMPOSE_PROJECT_NAME:-iqbill}_gowa
     restart: unless-stopped
     ports:
       - "${GOWA_HOST_BIND:-127.0.0.1}:${GOWA_HOST_PORT:-3000}:3000"

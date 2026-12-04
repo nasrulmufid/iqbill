@@ -20,6 +20,7 @@ readonly TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
 
 ACTION=""
 INSTALL_DIR=""
+INSTANCE_NAME=""
 REPO_URL="${IQBILL_REPO_URL:-$DEFAULT_REPO_URL}"
 NON_INTERACTIVE=false
 AUTO_YES=false
@@ -41,7 +42,10 @@ CURRENT_STEP="Initialization"
 SPINNER_PID=""
 
 # Runtime values populated during install
+CFG_INSTANCE_NAME="iqbill"
+CFG_DB_NAME="iqbill"
 CFG_APP_URL=""
+CFG_APP_BIND="0.0.0.0"
 CFG_APP_PORT="8080"
 CFG_GOWA_PORT="3000"
 CFG_ADMIN_EMAIL="admin@iqbill.local"
@@ -362,6 +366,32 @@ get_env_var() {
     printf '%s' "$val"
 }
 
+sanitize_instance_name() {
+    local raw="${1:-iqbill}"
+    local clean
+    clean="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9_-]+/_/g; s/^[_-]+//; s/[_-]+$//' | cut -c1-40)"
+    printf '%s' "${clean:-iqbill}"
+}
+
+resolve_instance_name_from_dir() {
+    local dir="$1"
+    local from_env=""
+    if [[ -f "${dir}/.env" ]]; then
+        from_env="$(get_env_var "${dir}/.env" "COMPOSE_PROJECT_NAME")"
+    fi
+    if [[ -n "$from_env" ]]; then
+        sanitize_instance_name "$from_env"
+        return 0
+    fi
+    if [[ -n "$INSTANCE_NAME" ]]; then
+        sanitize_instance_name "$INSTANCE_NAME"
+        return 0
+    fi
+    local base=""
+    base="$(basename -- "$dir" 2>/dev/null || echo iqbill)"
+    sanitize_instance_name "$base"
+}
+
 # ------------------------------------------------------------------------------
 # Step 1: Root, OS, Architecture & System Preflight Checks
 # ------------------------------------------------------------------------------
@@ -617,8 +647,15 @@ verify_docker_installation() {
 # Step 5: Prepare IQ Bill Source Directory
 # ------------------------------------------------------------------------------
 prepare_application_source() {
+    if [[ -n "$INSTANCE_NAME" ]]; then
+        INSTANCE_NAME="$(sanitize_instance_name "$INSTANCE_NAME")"
+    fi
+
     if [[ -z "$INSTALL_DIR" ]]; then
-        if [[ -f "${SCRIPT_DIR}/docker-compose.yml" && -f "${SCRIPT_DIR}/artisan" ]]; then
+        if [[ -n "$INSTANCE_NAME" ]]; then
+            local default_instance_dir="/opt/${INSTANCE_NAME}"
+            prompt_value "Installation directory for instance '${INSTANCE_NAME}'" "$default_instance_dir" INSTALL_DIR
+        elif [[ -f "${SCRIPT_DIR}/docker-compose.yml" && -f "${SCRIPT_DIR}/artisan" ]]; then
             INSTALL_DIR="$SCRIPT_DIR"
             ok "Using existing IQ Bill repository at: ${INSTALL_DIR}"
         else
@@ -643,7 +680,7 @@ prepare_application_source() {
 }
 
 # ------------------------------------------------------------------------------
-# Step 6: Configure Production .env (with Port Conflict & HTTPS Auto-Detection)
+# Step 6: Configure Production .env (with Multi-Instance, Port & HTTPS Detection)
 # ------------------------------------------------------------------------------
 configure_environment() {
     local env_file="${INSTALL_DIR}/.env"
@@ -655,6 +692,9 @@ configure_environment() {
         warn "An existing .env file was found at ${env_file}."
         if ! prompt_yes_no "Overwrite existing .env and regenerate production secrets? (Backup will be saved)" "n"; then
             info "Preserving existing .env file."
+            CFG_INSTANCE_NAME="$(resolve_instance_name_from_dir "$INSTALL_DIR")"
+            CFG_DB_NAME="$(get_env_var "$env_file" "DB_DATABASE")"
+            CFG_DB_NAME="${CFG_DB_NAME:-iqbill}"
             CFG_APP_URL="$(get_env_var "$env_file" "APP_URL")"
             CFG_APP_PORT="$(get_env_var "$env_file" "APP_PORT")"
             CFG_APP_PORT="${CFG_APP_PORT:-8080}"
@@ -665,8 +705,8 @@ configure_environment() {
             CFG_GOWA_USER="$(get_env_var "$env_file" "GOWA_BASIC_AUTH_USER")"
             CFG_GOWA_USER="${CFG_GOWA_USER:-iqbill}"
 
-            # Check for port conflicts on existing .env when containers aren't already holding them
-            if is_port_in_use "$CFG_GOWA_PORT" && ! docker ps --format '{{.Names}}' | grep -qx 'iqbill_gowa'; then
+            # Check for port conflicts on existing .env when this instance's gowa container isn't already holding it
+            if is_port_in_use "$CFG_GOWA_PORT" && ! docker ps --format '{{.Names}}' | grep -qx "${CFG_INSTANCE_NAME}_gowa"; then
                 local free_gowa
                 free_gowa="$(find_next_free_port 3010)"
                 warn "Host port ${CFG_GOWA_PORT} is already in use by another process. Updating GOWA_HOST_PORT to ${free_gowa}."
@@ -679,6 +719,32 @@ configure_environment() {
         chmod 600 "${env_file}.bak.${TIMESTAMP}"
         ok "Backed up previous .env to ${env_file}.bak.${TIMESTAMP}"
     fi
+
+    local default_instance
+    default_instance="$(resolve_instance_name_from_dir "$INSTALL_DIR")"
+    if [[ -n "$INSTANCE_NAME" ]]; then
+        CFG_INSTANCE_NAME="$INSTANCE_NAME"
+    else
+        prompt_value "Unique Docker instance/project name (e.g. iqbill, iqbill_cabang2)" "$default_instance" CFG_INSTANCE_NAME
+        CFG_INSTANCE_NAME="$(sanitize_instance_name "$CFG_INSTANCE_NAME")"
+    fi
+
+    # Prevent accidental collision with an already-deployed instance in another directory
+    local existing_owner_dir=""
+    existing_owner_dir="$(docker inspect -f '{{ index .Config.Labels "com.docker.compose.project.working_dir" }}' "${CFG_INSTANCE_NAME}_web" 2>/dev/null || true)"
+    local resolved_install_dir
+    resolved_install_dir="$(cd "$INSTALL_DIR" && pwd -P)"
+    while [[ -n "$existing_owner_dir" && "$existing_owner_dir" != "$resolved_install_dir" ]]; do
+        warn "Instance name '${CFG_INSTANCE_NAME}' is already in use by another stack at ${existing_owner_dir}."
+        if [[ "$NON_INTERACTIVE" == "true" ]]; then
+            die "Instance name '${CFG_INSTANCE_NAME}' conflicts with existing stack at ${existing_owner_dir}. Re-run with a unique --instance name."
+        fi
+        prompt_value "Choose a different unique instance name" "${CFG_INSTANCE_NAME}_2" CFG_INSTANCE_NAME
+        CFG_INSTANCE_NAME="$(sanitize_instance_name "$CFG_INSTANCE_NAME")"
+        existing_owner_dir="$(docker inspect -f '{{ index .Config.Labels "com.docker.compose.project.working_dir" }}' "${CFG_INSTANCE_NAME}_web" 2>/dev/null || true)"
+    done
+
+    CFG_DB_NAME="$(printf '%s' "$CFG_INSTANCE_NAME" | tr '-' '_')"
 
     local host_ip
     host_ip="$(detect_host_ip)"
@@ -696,6 +762,10 @@ configure_environment() {
     fi
 
     prompt_value "ISP / Company Name" "IQ Bill" CFG_COMPANY_NAME
+    prompt_value "MySQL database name for this instance" "$CFG_DB_NAME" CFG_DB_NAME
+    CFG_DB_NAME="$(printf '%s' "$CFG_DB_NAME" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9_]+/_/g; s/^_+//; s/_+$//' | cut -c1-48)"
+    CFG_DB_NAME="${CFG_DB_NAME:-iqbill}"
+
     prompt_value "Host HTTP port for IQ Bill web server" "$suggested_app_port" CFG_APP_PORT
     while is_port_in_use "$CFG_APP_PORT"; do
         warn "Port ${CFG_APP_PORT} is currently in use on this server."
@@ -746,12 +816,21 @@ configure_environment() {
     gowa_pass="$(generate_secret 24)"
     CFG_ADMIN_PASSWORD="$(generate_secret 16)"
 
+    local cookie_slug
+    cookie_slug="$(printf '%s' "$CFG_INSTANCE_NAME" | tr '-' '_')"
+
     cp "$template_file" "$env_file"
+    set_env_var "$env_file" "COMPOSE_PROJECT_NAME" "$CFG_INSTANCE_NAME"
     set_env_var "$env_file" "APP_KEY" "$app_key"
     set_env_var "$env_file" "APP_URL" "$CFG_APP_URL"
+    set_env_var "$env_file" "APP_HOST_BIND" "$CFG_APP_BIND"
     set_env_var "$env_file" "APP_PORT" "$CFG_APP_PORT"
+    set_env_var "$env_file" "SESSION_COOKIE" "${cookie_slug}_session"
     set_env_var "$env_file" "SESSION_SECURE_COOKIE" "$secure_cookie"
+    set_env_var "$env_file" "CACHE_PREFIX" "${cookie_slug}_"
+    set_env_var "$env_file" "REDIS_PREFIX" "${cookie_slug}_database_"
     set_env_var "$env_file" "TRUSTED_PROXIES" "$trusted_proxies"
+    set_env_var "$env_file" "DB_DATABASE" "$CFG_DB_NAME"
     set_env_var "$env_file" "DB_PASSWORD" "$db_pass"
     set_env_var "$env_file" "DB_ROOT_PASSWORD" "$db_root_pass"
     set_env_var "$env_file" "REDIS_PASSWORD" "$redis_pass"
@@ -762,12 +841,13 @@ configure_environment() {
     set_env_var "$env_file" "GOWA_IMAGE" "$DEFAULT_GOWA_IMAGE"
     set_env_var "$env_file" "GOWA_BASIC_AUTH_USER" "$CFG_GOWA_USER"
     set_env_var "$env_file" "GOWA_BASIC_AUTH_PASSWORD" "$gowa_pass"
+    set_env_var "$env_file" "GOWA_DEVICE_ID" "$CFG_INSTANCE_NAME"
     set_env_var "$env_file" "GOWA_HOST_BIND" "127.0.0.1"
     set_env_var "$env_file" "GOWA_HOST_PORT" "$CFG_GOWA_PORT"
 
     chmod 600 "$env_file"
     CFG_ENV_CREATED=true
-    ok "Generated production ${env_file} (chmod 600) with strong random secrets."
+    ok "Generated production ${env_file} (chmod 600) for instance '${CFG_INSTANCE_NAME}' with isolated secrets, cookie, cache & DB."
 }
 
 # ------------------------------------------------------------------------------
@@ -775,23 +855,31 @@ configure_environment() {
 # ------------------------------------------------------------------------------
 validate_and_deploy_stack() {
     cd "$INSTALL_DIR"
-    run_logged "Validating Docker Compose configuration" docker compose config --quiet
+    run_logged "Validating Docker Compose configuration (${CFG_INSTANCE_NAME})" docker compose config --quiet
 }
 
 build_and_start_stack() {
     cd "$INSTALL_DIR"
     run_logged "Pulling base runtime images (MySQL, Redis, Go-WhatsApp)" docker compose pull db redis gowa
     run_logged "Building IQ Bill production images (app & web)" docker compose build
-    run_logged "Starting IQ Bill production containers" docker compose up -d --remove-orphans
+    run_logged "Starting IQ Bill production containers (${CFG_INSTANCE_NAME})" docker compose up -d --remove-orphans
 }
 
 wait_for_stack_health() {
     cd "$INSTALL_DIR"
     local timeout_sec=180
     local elapsed=0
-    local health_containers=(iqbill_db iqbill_redis iqbill_app iqbill_web iqbill_queue iqbill_scheduler)
+    local prefix="${CFG_INSTANCE_NAME:-iqbill}"
+    local health_containers=(
+        "${prefix}_db"
+        "${prefix}_redis"
+        "${prefix}_app"
+        "${prefix}_web"
+        "${prefix}_queue"
+        "${prefix}_scheduler"
+    )
 
-    info "Waiting for containers to become healthy (timeout: ${timeout_sec}s)..."
+    info "Waiting for instance '${prefix}' containers to become healthy (timeout: ${timeout_sec}s)..."
 
     while (( elapsed < timeout_sec )); do
         local all_ready=true
@@ -799,7 +887,8 @@ wait_for_stack_health() {
         local cname
 
         for cname in "${health_containers[@]}"; do
-            local state health
+            local state health svc
+            svc="${cname#"${prefix}_"}"
             state="$(docker inspect -f '{{.State.Status}}' "$cname" 2>/dev/null || echo missing)"
             health="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$cname" 2>/dev/null || echo none)"
 
@@ -807,17 +896,17 @@ wait_for_stack_health() {
                 printf '\n'
                 err "Container '${cname}' exited unexpectedly (status: ${state})."
                 docker logs --tail 40 "$cname" >> "$LOG_FILE" 2>&1 || true
-                die "Container '${cname}' failed to start. Check logs via: docker compose -f ${INSTALL_DIR}/docker-compose.yml logs ${cname#iqbill_}"
+                die "Container '${cname}' failed to start. Check logs via: docker compose -f ${INSTALL_DIR}/docker-compose.yml logs ${svc}"
             fi
 
             if [[ "$state" != "running" || ( "$health" != "healthy" && "$health" != "none" ) ]]; then
                 all_ready=false
             fi
-            summary+="${cname#iqbill_}:${health} "
+            summary+="${svc}:${health} "
         done
 
         local gowa_state
-        gowa_state="$(docker inspect -f '{{.State.Status}}' iqbill_gowa 2>/dev/null || echo missing)"
+        gowa_state="$(docker inspect -f '{{.State.Status}}' "${prefix}_gowa" 2>/dev/null || echo missing)"
         if [[ "$gowa_state" != "running" ]]; then
             all_ready=false
         fi
@@ -829,7 +918,7 @@ wait_for_stack_health() {
 
         if [[ "$all_ready" == "true" ]]; then
             [[ -t 1 ]] && printf '\n'
-            ok "All 7 IQ Bill production containers are healthy and running!"
+            ok "All 7 IQ Bill containers for instance '${prefix}' are healthy and running!"
             break
         fi
 
@@ -855,7 +944,10 @@ print_install_summary() {
     printf '\n%s======================================================================%s\n' "$C_GREEN" "$C_RESET"
     printf '%s  IQ BILL DEPLOYMENT COMPLETE%s\n' "$C_BOLD$C_GREEN" "$C_RESET"
     printf '%s======================================================================%s\n' "$C_GREEN" "$C_RESET"
+    printf '  Instance Name         : %s%s%s\n' "$C_BOLD" "$CFG_INSTANCE_NAME" "$C_RESET"
     printf '  Application URL       : %s%s%s\n' "$C_BOLD" "$CFG_APP_URL" "$C_RESET"
+    printf '  Host HTTP Port        : %s:%s\n' "$CFG_APP_BIND" "$CFG_APP_PORT"
+    printf '  Database Name         : %s (isolated container: %s_db)\n' "$CFG_DB_NAME" "$CFG_INSTANCE_NAME"
     printf '  Install Directory     : %s\n' "$INSTALL_DIR"
     printf '  Super Admin Email     : %s\n' "$CFG_ADMIN_EMAIL"
     if [[ "$CFG_ENV_CREATED" == "true" && -n "$CFG_ADMIN_PASSWORD" ]]; then
@@ -864,7 +956,7 @@ print_install_summary() {
     else
         printf '  Initial Password      : (preserved from existing %s/.env)\n' "$INSTALL_DIR"
     fi
-    printf '  Go-WhatsApp Internal  : http://gowa:3000 (auto-synced to IQ Bill)\n'
+    printf '  Go-WhatsApp Internal  : http://gowa:3000 (isolated per instance)\n'
     printf '  Go-WhatsApp Host Bind : 127.0.0.1:%s (user: %s)\n' "$CFG_GOWA_PORT" "$CFG_GOWA_USER"
     printf '  Installation Log      : %s\n' "$LOG_FILE"
     printf '%s======================================================================%s\n' "$C_GREEN" "$C_RESET"
@@ -943,33 +1035,44 @@ do_uninstall() {
     printf '\n%s%s — Production Linux Uninstaller%s\n' "$C_BOLD$C_RED" "$APP_BRAND" "$C_RESET"
 
     step_banner 1 5 "Locating Installation & Confirming Uninstall Options"
+    if [[ -n "$INSTANCE_NAME" ]]; then
+        INSTANCE_NAME="$(sanitize_instance_name "$INSTANCE_NAME")"
+    fi
+
     if [[ -z "$INSTALL_DIR" ]]; then
-        if [[ -f "${SCRIPT_DIR}/docker-compose.yml" && -f "${SCRIPT_DIR}/artisan" ]]; then
+        if [[ -n "$INSTANCE_NAME" ]]; then
+            local default_instance_dir="/opt/${INSTANCE_NAME}"
+            prompt_value "IQ Bill installation directory to uninstall" "$default_instance_dir" INSTALL_DIR
+        elif [[ -f "${SCRIPT_DIR}/docker-compose.yml" && -f "${SCRIPT_DIR}/artisan" ]]; then
             INSTALL_DIR="$SCRIPT_DIR"
         else
             prompt_value "IQ Bill installation directory to uninstall" "$DEFAULT_INSTALL_DIR" INSTALL_DIR
         fi
     fi
-    info "Target directory: ${INSTALL_DIR}"
+
+    CFG_INSTANCE_NAME="$(resolve_instance_name_from_dir "$INSTALL_DIR")"
+    info "Target instance  : ${CFG_INSTANCE_NAME}"
+    info "Target directory : ${INSTALL_DIR}"
 
     if [[ "$AUTO_YES" != "true" ]]; then
-        if prompt_yes_no "Delete persistent Docker volumes (MySQL database, Redis, storage, WhatsApp session)?" "n"; then
+        if prompt_yes_no "Delete persistent Docker volumes for '${CFG_INSTANCE_NAME}' (MySQL database, Redis, storage, WhatsApp session)?" "n"; then
             PURGE_VOLUMES=true
         fi
-        if prompt_yes_no "Remove IQ Bill Docker images?" "y"; then
+        if prompt_yes_no "Remove IQ Bill Docker images for '${CFG_INSTANCE_NAME}'?" "y"; then
             PURGE_IMAGES=true
         fi
         if [[ -d "$INSTALL_DIR" ]] && prompt_yes_no "Delete application directory (${INSTALL_DIR})?" "n"; then
             PURGE_FILES=true
         fi
-        if prompt_yes_no "Also uninstall Docker Engine & plugins from this server? (Affects OTHER Docker apps!)" "n"; then
+        if prompt_yes_no "Also uninstall Docker Engine & plugins from this server? (Affects ALL Docker apps!)" "n"; then
             PURGE_DOCKER=true
         fi
 
         printf '\n%s  Uninstall Plan:%s\n' "$C_BOLD" "$C_RESET"
-        printf '    - Stop & remove IQ Bill containers/networks : YES\n'
+        printf '    - Target instance                           : %s\n' "$CFG_INSTANCE_NAME"
+        printf '    - Stop & remove instance containers/networks: YES\n'
         printf '    - Purge Docker volumes (DB & WA sessions)   : %s\n' "$PURGE_VOLUMES"
-        printf '    - Remove IQ Bill Docker images              : %s\n' "$PURGE_IMAGES"
+        printf '    - Remove instance Docker images             : %s\n' "$PURGE_IMAGES"
         printf '    - Delete directory %-24s : %s\n' "(${INSTALL_DIR})" "$PURGE_FILES"
         printf '    - Purge Docker Engine from host             : %s\n\n' "$PURGE_DOCKER"
 
@@ -981,10 +1084,12 @@ do_uninstall() {
         fi
     fi
 
+    local db_container="${CFG_INSTANCE_NAME}_db"
+
     step_banner 2 5 "Pre-Uninstall Database Backup Check"
-    if [[ "$PURGE_VOLUMES" == "true" ]] && command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}}' | grep -qx 'iqbill_db'; then
-        if prompt_yes_no "Create a SQL backup of MySQL before wiping volumes?" "y"; then
-            local backup_file="/root/iqbill-backup-${TIMESTAMP}.sql"
+    if [[ "$PURGE_VOLUMES" == "true" ]] && command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}}' | grep -qx "$db_container"; then
+        if prompt_yes_no "Create a SQL backup of MySQL (${db_container}) before wiping volumes?" "y"; then
+            local backup_file="/root/${CFG_INSTANCE_NAME}-backup-${TIMESTAMP}.sql"
             local db_user db_pass db_name
             db_user="$(get_env_var "${INSTALL_DIR}/.env" "DB_USERNAME")"
             db_pass="$(get_env_var "${INSTALL_DIR}/.env" "DB_PASSWORD")"
@@ -992,7 +1097,7 @@ do_uninstall() {
             db_user="${db_user:-iqbill}"
             db_name="${db_name:-iqbill}"
             if [[ -n "$db_pass" ]]; then
-                if docker exec iqbill_db mysqldump -u"$db_user" -p"$db_pass" "$db_name" > "$backup_file" 2>> "$LOG_FILE"; then
+                if docker exec -e MYSQL_PWD="$db_pass" "$db_container" mysqldump -u"$db_user" "$db_name" > "$backup_file" 2>> "$LOG_FILE"; then
                     chmod 600 "$backup_file"
                     ok "Database backup saved to ${backup_file}"
                 else
@@ -1007,25 +1112,30 @@ do_uninstall() {
         info "Skipping database backup."
     fi
 
-    step_banner 3 5 "Stopping & Removing IQ Bill Containers, Networks & Volumes"
+    step_banner 3 5 "Stopping & Removing Instance Containers, Networks & Volumes"
     if command -v docker >/dev/null 2>&1 && [[ -f "${INSTALL_DIR}/docker-compose.yml" ]]; then
         cd "$INSTALL_DIR"
         local down_args=(down --remove-orphans)
         [[ "$PURGE_VOLUMES" == "true" ]] && down_args+=(-v)
         [[ "$PURGE_IMAGES" == "true" ]] && down_args+=(--rmi local)
 
-        run_logged "Running docker compose ${down_args[*]}" docker compose "${down_args[@]}" || true
+        run_logged "Running docker compose ${down_args[*]} (${CFG_INSTANCE_NAME})" docker compose "${down_args[@]}" || true
 
         if [[ "$PURGE_IMAGES" == "true" ]]; then
             local gowa_img
             gowa_img="$(get_env_var "${INSTALL_DIR}/.env" "GOWA_IMAGE")"
             gowa_img="${gowa_img:-$DEFAULT_GOWA_IMAGE}"
-            run_logged "Removing Go-WhatsApp image (${gowa_img})" docker rmi -f "$gowa_img" || true
+            if [[ -z "$(docker ps -a --filter "ancestor=${gowa_img}" -q 2>/dev/null || true)" ]]; then
+                run_logged "Removing unused Go-WhatsApp image (${gowa_img})" docker rmi -f "$gowa_img" || true
+            else
+                info "Keeping Go-WhatsApp image (${gowa_img}) because another instance still uses it."
+            fi
         fi
     elif command -v docker >/dev/null 2>&1; then
-        info "docker-compose.yml not found in ${INSTALL_DIR}; cleaning up named iqbill_* containers if present."
-        local c
-        for c in iqbill_web iqbill_app iqbill_queue iqbill_scheduler iqbill_db iqbill_redis iqbill_gowa; do
+        info "docker-compose.yml not found in ${INSTALL_DIR}; cleaning up named ${CFG_INSTANCE_NAME}_* containers if present."
+        local svc c
+        for svc in web app queue scheduler db redis gowa; do
+            c="${CFG_INSTANCE_NAME}_${svc}"
             if docker ps -a --format '{{.Names}}' | grep -qx "$c"; then
                 run_logged "Removing container ${c}" docker rm -f "$c" || true
             fi
@@ -1056,25 +1166,33 @@ do_uninstall() {
     fi
 
     printf '\n%s======================================================================%s\n' "$C_GREEN" "$C_RESET"
-    printf '%s  IQ BILL UNINSTALL COMPLETED%s\n' "$C_BOLD$C_GREEN" "$C_RESET"
+    printf '%s  IQ BILL UNINSTALL COMPLETED (%s)%s\n' "$C_BOLD$C_GREEN" "$CFG_INSTANCE_NAME" "$C_RESET"
     printf '%s======================================================================%s\n' "$C_GREEN" "$C_RESET"
     printf '  Uninstall Log : %s\n' "$LOG_FILE"
     printf '%s======================================================================%s\n\n' "$C_GREEN" "$C_RESET"
 }
 
 # ------------------------------------------------------------------------------
-# Status & Diagnostics
+# Status, Multi-Instance Discovery & Diagnostics
 # ------------------------------------------------------------------------------
 do_status() {
+    if [[ -n "$INSTANCE_NAME" ]]; then
+        INSTANCE_NAME="$(sanitize_instance_name "$INSTANCE_NAME")"
+    fi
+
     if [[ -z "$INSTALL_DIR" ]]; then
-        if [[ -f "${SCRIPT_DIR}/docker-compose.yml" ]]; then
+        if [[ -n "$INSTANCE_NAME" && -d "/opt/${INSTANCE_NAME}" ]]; then
+            INSTALL_DIR="/opt/${INSTANCE_NAME}"
+        elif [[ -f "${SCRIPT_DIR}/docker-compose.yml" ]]; then
             INSTALL_DIR="$SCRIPT_DIR"
         else
             INSTALL_DIR="$DEFAULT_INSTALL_DIR"
         fi
     fi
 
-    printf '\n%s%s — System & Container Status%s\n\n' "$C_BOLD$C_CYAN" "$APP_BRAND" "$C_RESET"
+    CFG_INSTANCE_NAME="$(resolve_instance_name_from_dir "$INSTALL_DIR")"
+
+    printf '\n%s%s — System & Container Status (%s)%s\n\n' "$C_BOLD$C_CYAN" "$APP_BRAND" "$CFG_INSTANCE_NAME" "$C_RESET"
 
     if command -v docker >/dev/null 2>&1; then
         ok "Docker Engine  : $(docker --version)"
@@ -1089,6 +1207,7 @@ do_status() {
     fi
 
     if [[ -f "${INSTALL_DIR}/docker-compose.yml" ]]; then
+        info "Instance dir   : ${INSTALL_DIR}"
         printf '\n'
         (cd "$INSTALL_DIR" && docker compose ps)
     else
@@ -1097,36 +1216,75 @@ do_status() {
     printf '\n'
 }
 
+do_list() {
+    printf '\n%s%s — Deployed Docker Instances on This Server%s\n\n' "$C_BOLD$C_CYAN" "$APP_BRAND" "$C_RESET"
+
+    if ! command -v docker >/dev/null 2>&1; then
+        err "Docker Engine is not installed."
+        exit 1
+    fi
+
+    local rows=""
+    rows="$(docker ps -a --filter 'label=com.docker.compose.service=web' \
+        --format '{{.Label "com.docker.compose.project"}}|{{.Names}}|{{.Status}}|{{.Ports}}|{{.Label "com.docker.compose.project.working_dir"}}' 2>/dev/null || true)"
+
+    if [[ -z "$rows" ]]; then
+        info "No IQ Bill Docker web instances detected on this server."
+        printf '\n'
+        return 0
+    fi
+
+    printf '  %-20s %-24s %-22s %-24s %s\n' "INSTANCE" "WEB CONTAINER" "STATUS" "PORTS" "DIRECTORY"
+    printf '  %-20s %-24s %-22s %-24s %s\n' "--------------------" "------------------------" "----------------------" "------------------------" "-------------------------"
+
+    local line proj cname status ports workdir
+    while IFS='|' read -r proj cname status ports workdir; do
+        [[ -z "$proj" ]] && continue
+        # Show Compose stacks whose working dir looks like an IQ Bill app (artisan present) or container name contains iqbill
+        if [[ -f "${workdir}/artisan" || "$cname" == *iqbill* || "$proj" == *iqbill* ]]; then
+            printf '  %-20s %-24s %-22s %-24s %s\n' "$proj" "$cname" "$status" "${ports:--}" "${workdir:--}"
+        fi
+    done <<< "$rows"
+    printf '\n'
+}
+
 # ------------------------------------------------------------------------------
 # Usage & Interactive Menu
 # ------------------------------------------------------------------------------
 show_help() {
     cat <<EOF
-${APP_BRAND} — Production Linux Installer & Uninstaller
+${APP_BRAND} — Production Linux Installer & Multi-Instance Manager
 
 Usage:
-  sudo bash $0                         Open interactive menu
-  sudo bash $0 install [options]       Install Docker (if needed) and deploy IQ Bill
-  sudo bash $0 uninstall [options]     Stop and uninstall IQ Bill
-  sudo bash $0 status [--dir PATH]     Show Docker and IQ Bill container status
+  sudo bash $0                              Open interactive menu
+  sudo bash $0 install [options]            Install Docker (if needed) and deploy an IQ Bill instance
+  sudo bash $0 uninstall [options]          Stop and uninstall an IQ Bill instance
+  sudo bash $0 status [--dir|--instance]    Show Docker and instance container status
+  sudo bash $0 list                         List all IQ Bill Docker instances on this server
 
 Options:
-  --dir PATH             Installation directory (default: current repo or /opt/iqbill)
+  --instance NAME        Unique instance / Compose project name (e.g. iqbill_cabang1, iqbill_cabang2)
+  --dir PATH             Installation directory (default: /opt/<instance>, current repo, or /opt/iqbill)
   --repo URL             Git repository URL when installing into a fresh directory
   --non-interactive      Use defaults and auto-generated secrets without prompting
   --yes, -y              Skip interactive confirmation prompts (for automation)
-  --purge-volumes        [uninstall] Remove Docker volumes (database, storage, GOWA)
-  --purge-images         [uninstall] Remove IQ Bill and GOWA Docker images
-  --purge-files          [uninstall] Delete the IQ Bill installation directory
-  --purge-docker         [uninstall] Completely uninstall Docker Engine & plugins
+  --purge-volumes        [uninstall] Remove Docker volumes for this instance only
+  --purge-images         [uninstall] Remove Docker images for this instance
+  --purge-files          [uninstall] Delete this instance's installation directory
+  --purge-docker         [uninstall] Completely uninstall Docker Engine & plugins (affects ALL apps)
   -h, --help             Show this help message
+
+Multi-instance example (2 isolated IQ Bill apps on 1 server):
+  sudo bash $0 install --instance iqbill_cabang1 --dir /opt/iqbill-cabang1
+  sudo bash $0 install --instance iqbill_cabang2 --dir /opt/iqbill-cabang2
+  sudo bash $0 list
 EOF
 }
 
 parse_args() {
     if (( $# > 0 )); then
         case "$1" in
-            install|uninstall|status)
+            install|uninstall|status|list)
                 ACTION="$1"
                 shift
                 ;;
@@ -1139,6 +1297,11 @@ parse_args() {
 
     while (( $# > 0 )); do
         case "$1" in
+            --instance)
+                [[ $# -ge 2 ]] || die "Option --instance requires an instance name argument."
+                INSTANCE_NAME="$2"
+                shift 2
+                ;;
             --dir)
                 [[ $# -ge 2 ]] || die "Option --dir requires a path argument."
                 INSTALL_DIR="$2"
@@ -1187,21 +1350,23 @@ parse_args() {
 
 interactive_menu() {
     printf '\n%s======================================================================%s\n' "$C_CYAN" "$C_RESET"
-    printf '%s  IQ Bill — Linux Deployment Manager%s\n' "$C_BOLD$C_CYAN" "$C_RESET"
+    printf '%s  IQ Bill — Linux Deployment & Multi-Instance Manager%s\n' "$C_BOLD$C_CYAN" "$C_RESET"
     printf '%s  Billing RT/RW Net & Management PPPOE Mikrotik REST API%s\n' "$C_DIM" "$C_RESET"
     printf '%s======================================================================%s\n' "$C_CYAN" "$C_RESET"
-    printf '  1) Install IQ Bill (Check OS -> Docker Engine & Plugins -> Deploy)\n'
-    printf '  2) Uninstall IQ Bill (Safe / Complete Cleanup)\n'
-    printf '  3) Check System & Container Status\n'
-    printf '  4) Exit\n\n'
+    printf '  1) Install IQ Bill Instance (Check OS -> Docker -> Deploy)\n'
+    printf '  2) Uninstall IQ Bill Instance (Safe / Complete Cleanup)\n'
+    printf '  3) Check Instance & Container Status\n'
+    printf '  4) List All IQ Bill Instances on This Server\n'
+    printf '  5) Exit\n\n'
 
     local choice=""
-    read -r -p "  Select an option [1-4]: " choice
+    read -r -p "  Select an option [1-5]: " choice
     case "$choice" in
         1) do_install ;;
         2) do_uninstall ;;
         3) do_status ;;
-        4) info "Goodbye."; exit 0 ;;
+        4) do_list ;;
+        5) info "Goodbye."; exit 0 ;;
         *) die "Invalid menu selection: ${choice}" ;;
     esac
 }
@@ -1213,6 +1378,7 @@ main() {
         install)   do_install ;;
         uninstall) do_uninstall ;;
         status)    do_status ;;
+        list)      do_list ;;
         "")        interactive_menu ;;
     esac
 }
