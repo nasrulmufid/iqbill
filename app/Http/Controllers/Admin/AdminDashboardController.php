@@ -8,6 +8,7 @@ use App\Enums\InvoiceStatus;
 use App\Enums\PaymentStatus;
 use App\Enums\SubscriptionStatus;
 use App\Http\Controllers\Controller;
+use App\Models\Customer;
 use App\Models\Invoice;
 use App\Models\MikrotikRouter;
 use App\Models\Payment;
@@ -76,21 +77,32 @@ class AdminDashboardController extends Controller
         $endMonth = $now->copy()->endOfMonth();
 
         $buckets = [];
+        $customerBuckets = [];
+        $customerActiveDays = [];
         for ($i = 0; $i < 12; $i++) {
             $month = $startMonth->copy()->addMonths($i);
             $key = $month->format('Y-m');
-            $buckets[$key] = [
+            $baseBucket = [
                 'key' => $key,
                 'short_label' => $monthNames[$month->month],
                 'year_short' => "'" . $month->format('y'),
                 'full_label' => $monthNames[$month->month] . ' ' . $month->year,
                 'show_year' => $i === 0 || $month->month === 1,
+                'is_current' => $key === $currentMonthKey,
+            ];
+
+            $buckets[$key] = array_merge($baseBucket, [
                 'net' => 0.0,
                 'gross' => 0.0,
                 'fee' => 0.0,
                 'count' => 0,
-                'is_current' => $key === $currentMonthKey,
-            ];
+            ]);
+
+            $customerBuckets[$key] = array_merge($baseBucket, [
+                'count' => 0,
+                'active_days' => 0,
+            ]);
+            $customerActiveDays[$key] = [];
         }
 
         $queryStart = $startMonth->copy()->subDay();
@@ -123,6 +135,30 @@ class AdminDashboardController extends Controller
             $buckets[$key]['count']++;
         }
 
+        $windowCustomers = Customer::query()
+            ->whereBetween('created_at', [$queryStart, $queryEnd])
+            ->select(['id', 'created_at'])
+            ->get();
+
+        foreach ($windowCustomers as $customer) {
+            $registeredAt = $customer->created_at?->timezone('Asia/Jakarta');
+            if ($registeredAt === null) {
+                continue;
+            }
+            $key = $registeredAt->format('Y-m');
+            if (!isset($customerBuckets[$key])) {
+                continue;
+            }
+            $customerBuckets[$key]['count']++;
+            $customerActiveDays[$key][$registeredAt->format('Y-m-d')] = true;
+        }
+
+        foreach ($customerBuckets as $key => $row) {
+            $customerBuckets[$key]['active_days'] = count($customerActiveDays[$key]);
+        }
+
+        $totalCustomers = Customer::query()->count();
+
         $monthlyRevenue = array_values(array_map(static function (array $row): array {
             $row['gross'] = round($row['gross'], 2);
             $row['fee'] = round($row['fee'], 2);
@@ -130,6 +166,8 @@ class AdminDashboardController extends Controller
 
             return $row;
         }, $buckets));
+
+        $monthlyNewCustomers = array_values($customerBuckets);
 
         return view('admin.dashboard', [
             'paidStats' => $paidStats,
@@ -141,6 +179,8 @@ class AdminDashboardController extends Controller
             'automation' => $healthService->getAutomationStatus(),
             'recentInvoices' => $recentInvoices,
             'monthlyRevenue' => $monthlyRevenue,
+            'monthlyNewCustomers' => $monthlyNewCustomers,
+            'totalCustomers' => $totalCustomers,
         ]);
     }
 }
